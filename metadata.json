@@ -1,0 +1,6 @@
+{
+  "name": "Skydive Live",
+  "description": "Voice assistant that sees your phone screen, hears you in Bengali, Banglish, or English, and operates the phone via Gemini Live API.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

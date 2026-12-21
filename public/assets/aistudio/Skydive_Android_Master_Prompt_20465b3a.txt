@@ -1,0 +1,982 @@
+﻿Skydive Live for Android — complete build specification
+You are a senior Android engineer. Build the native Android app Skydive Live exactly as this document specifies. Read every part before you write code.
+Skydive Live is the Android version of a working Windows app with the same name. It is a voice assistant that sees the phone screen, hears the user and operates the phone through the Gemini Live API. It taps, swipes, types, opens apps, fills forms and reads screens, so the user can do almost everything by voice. The user speaks Bengali (Bangla), Banglish or English. The assistant answers in the user's language.
+Every feature in this document is required. Do not simplify features, skip them or replace them with placeholders. If something truly cannot be done in this build environment, say so clearly in your reply and leave a TODO comment at that spot. Never drop a feature silently.
+
+PART 1 — Technical rules (non-negotiable)
+    1. Platform
+        ◦ Native Android: Kotlin, Jetpack Compose and Material 3.
+        ◦ Single activity (MainActivity) and a single Gradle module.
+        ◦ No NDK or C++, and no XML layouts. Use XML only where Android requires it: AndroidManifest.xml, res/xml/accessibility_service_config.xml, res/xml/file_paths.xml (FileProvider) and value resources.
+    2. SDK levels: minSdk 30 (Android 11, needed for AccessibilityService.takeScreenshot). targetSdk and compileSdk are the latest stable.
+    3. Network
+        ◦ No server, no Firebase and no Gemini SDK. The app talks to the Gemini Live API directly over a WebSocket (OkHttp), using the API key the user types into Settings (Part 6).
+        ◦ Never hard-code a key.
+        ◦ Keep the default model name gemini-4-live: it is the current Live model, so do not "correct" it.
+    4. Libraries: OkHttp (WebSocket), kotlinx.coroutines and Flow, kotlinx.serialization or org.json, AndroidX DataStore, Lifecycle/ViewModel and Compose Material 3. Nothing else is needed.
+    5. Architecture: organise the code in these packages:
+Package	Contents
+data	settings, memory, profile, files
+live	WebSocket client, message builders and parsers
+audio	microphone, playback, echo handling
+screen	screenshots, frame encoding, grid, change detection
+access	the AccessibilityService, gestures, node search, overlays
+tools	tool declarations and executors
+session	the engine ("brain"), runs inside a foreground service
+ui	Compose screens
+       
+       The session engine must not depend on Android UI, so that its logic can be unit-tested with fakes.
+    6. Threads: network and heavy work never run on the main thread. All long-lived work (connection, microphone, frames, tools) lives in a foreground service (Part 2), not in the activity, so it keeps running while other apps are in front.
+    7. Tests: write JVM unit tests for the pure logic listed in Part 14.
+
+PART 2 — Android components, permissions and manifest
+Permissions
+    • Core: INTERNET, RECORD_AUDIO, FOREGROUND_SERVICE, FOREGROUND_SERVICE_MICROPHONE, POST_NOTIFICATIONS, WAKE_LOCK, MODIFY_AUDIO_SETTINGS.
+    • Optional: MANAGE_EXTERNAL_STORAGE (needed only by the file tools) and REQUEST_IGNORE_BATTERY_OPTIMIZATIONS.
+    • Package visibility: <queries> for launcher activities (MAIN/LAUNCHER) and for VIEW of https (browsers).
+Components
+    • MainActivity: the Compose UI.
+    • SessionService: a foreground service with android:foregroundServiceType="microphone".
+        ◦ Start it only from the visible activity, when the user taps Start voice. Android forbids starting the microphone from the background.
+        ◦ Ongoing notification "Skydive Live is listening" with the actions Stop, Mute/Unmute and End.
+        ◦ It owns the session engine, the WebSocket, the microphone and the frame loop.
+    • SkydiveAccessibilityService: the app's eyes and hands.
+        ◦ Config res/xml/accessibility_service_config.xml:
+            ▪ accessibilityEventTypes="typeAllMask", accessibilityFeedbackType="feedbackGeneric", notificationTimeout="100", isAccessibilityTool="false".
+            ▪ accessibilityFlags="flagDefault|flagRetrieveInteractiveWindows|flagReportViewIds|flagIncludeNotImportantViews". Do NOT request touch exploration.
+            ▪ canRetrieveWindowContent="true", canPerformGestures="true", canTakeScreenshot="true".
+            ▪ A clear description: what the service does, and that screen images go to Google Gemini only while a session runs.
+        ◦ The service offers its abilities to the session engine through a singleton holder with an observable connected/disconnected state.
+    • SkydiveTileService: a Quick Settings tile "Skydive Live" that opens the app and starts or ends the session. It replaces the Windows hotkeys.
+    • FileProvider: opens files for open_path.
+
+PART 3 — First start: setup and permissions
+A Setup screen shows a checklist. It is also reachable from Settings > Permissions. Each item shows a live status, re-checked when the app resumes, and has one button:
+    1. Gemini API key: opens the key field. Hint: "Get a key at aistudio.google.com/apikey".
+    2. Microphone: runtime permission.
+    3. Notifications: runtime permission (Android 13+).
+    4. Accessibility service "Skydive Live"
+        ◦ Before sending the user to Android settings, show a prominent disclosure dialog: "Skydive Live reads what is on your screen and taps and types for you, only while a session runs. Screen images and your voice are sent to Google Gemini to understand them. This app keeps nothing on any server."
+        ◦ The button opens Settings.ACTION_ACCESSIBILITY_SETTINGS.
+        ◦ Hint under it: "If Android says this setting is restricted (Android 13 and newer): open Settings > Apps > Skydive Live > ⋮ (top right) > Allow restricted settings, then try again."
+    5. All files access (optional, for the file tools): ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION.
+    6. Battery: "Don't let Android stop the assistant" (recommended, so phones like Xiaomi, Oppo, vivo or Samsung do not kill the session). Uses ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS.
+Start voice needs items 1, 2 and 4. Tapping it before they are done opens this screen.
+
+PART 4 — Screens and layout
+Main screen
+Portrait first. In landscape, the preview moves to the right.
+    • Top bar
+        ◦ Status dot: grey = not connected, amber = connecting, green = live, red = error.
+        ◦ Title "Skydive Live" and a badge: "Not connected", "Connecting…", "Live" or "Reconnecting…".
+        ◦ A Settings button and the primary button Start voice, which becomes End session while a session runs.
+    • Watch banner (only while watching, Part 11.7)
+        ◦ Title "Watching the screen", a badge "Acts on its own" and a Stop watching button.
+        ◦ The goal, in up to two lines.
+        ◦ A status line: "<app name>" · <minutes> of <limit> min · woken <n> times · acted <m> times. For a whole-screen watch it starts with "The whole screen".
+        ◦ While comparisons are paused because the watched app is not in front, append  · paused: <app> is not in front.
+    • Task card (only while a long task exists, Part 11.5; collapsible)
+        ◦ The goal and a status line: "Working", "Waiting for your answer: """, "Paused ()", "Done" or "Could not finish".
+        ◦ The steps with marks: done ✓, now ▶, to do ○, skipped –.
+        ◦ Collapsible "Notes" and the time worked.
+        ◦ Buttons Pause/Resume and Cancel task. When the task is finished: Open report and Close.
+    • Chat list
+        ◦ User messages are bubbles on the right, assistant messages on the left.
+        ◦ Notices: info grey, warning amber, error red.
+        ◦ Transcription pieces that arrive less than 1.5 s apart are merged into one bubble.
+        ◦ Tool cards show the tool name, an ok/failed badge and the duration in ms. They are collapsed by default and expanded when the tool failed. They show the arguments as pretty JSON and the result text.
+    • "What the assistant sees" (collapsible)
+        ◦ The latest frame sent to Gemini, with red crosshair markers at the points the assistant acted on.
+        ◦ Caption: W x H pixels · N ms to capture · Acted on: (x, y) (x, y).
+    • Live meters: two level bars, "Microphone" and "Assistant's voice".
+    • Bottom row
+        ◦ A text field "Type to the assistant…" (enabled while a session runs), Send, Mute/Unmute and Stop. Stop halts the assistant (Part 11.8); it does not end the session.
+        ◦ Hint line: "Stop any time: ■ on the floating bubble, in the notification, or here."
+Settings screen
+    • A scrollable list with the sections of Part 5. Each section has a small uppercase title; each control has a label and a one-line grey hint.
+    • Settings save automatically 1 second after the last change.
+    • Note at the end: "Connection and voice settings are read when a session starts. Stop and start the session to apply them."
+Memory screen (Settings > Memory and routines)
+    • Intro text: Say "remember that …" and the assistant knows it in every session. Say "save this as a routine called …" and later "run …" to repeat a job. Passwords, PINs, codes and card numbers are never saved.
+    • Saved facts, each with Forget.
+    • Routines: name, number of steps, last run, Run and Delete.
+    • When empty: "Nothing is saved yet."
+Reports screen (Settings > Long tasks > Reports)
+The saved task reports, newest first, each with Open and Share.
+Look
+    • Material 3.
+    • Dark theme (default, following the system): background #0F1218, cards #171B24, accent sky blue #38BDF8.
+    • Light theme: white / #F6F7FA with accent #2563EB.
+    • Bengali text must render correctly everywhere. Use system fonts.
+
+PART 5 — Settings (labels, hints, defaults)
+Store all settings in DataStore. Store the API key encrypted with an Android Keystore AES-GCM key.
+Gemini connection
+    • API key: password field with Show/Hide. Hint "Kept on this phone only." Empty by default.
+    • Model: text, default gemini-4-live. An empty field means the default.
+    • Voice: text. Hint "empty: the model's default voice".
+    • Voice language: text. Hint "empty: automatic (for example bn-BD, en-US)".
+    • Button Test connection
+        ◦ Opens a WebSocket, sends the setup (Part 6.3) and waits up to 10 s for setupComplete, then closes.
+        ◦ Shows "Connection works." or the server's error text (for example "API key not valid").
+About you
+    • Your own instructions
+        ◦ Multi-line, at most 4000 characters, with a counter "N of 4000 characters".
+        ◦ Hint: "The assistant follows these in every session, for example how to speak to you, what to avoid, or how you like things done."
+        ◦ Placeholder: "For example: Always answer in Bangla. Call me Bhaiya. Never open YouTube. Reply to my friends in a friendly, short way."
+    • Toggle Use my details to fill in forms, default ON. Hint: "Whenever a website or form asks for them (sign-ups, applications, orders), the assistant fills in the details below without asking you each time. Leave out what you do not want to share."
+    • Detail fields
+        ◦ All optional, trimmed, single line, at most 200 characters each: Full name, Date of birth, Age, Gender, E-mail, Phone, Address, City, Postcode, Country, Occupation.
+        ◦ "Other details (one per line, for example: School: ..., Blood group: ...)": multi-line, at most 1500 characters.
+        ◦ The fields are greyed out while the toggle is off.
+    • Hint: "Never type passwords or card numbers here. The details stay on this phone and go to Gemini only inside the assistant's instructions; they are not written to the log."
+Screen
+    • Screen frames: Every second (fastest the API allows) [default] / Every 2 seconds / Only after actions.
+    • Send a fresh frame right after actions: ON. "The assistant sees what its taps did before it plans the next step."
+    • Frame detail: Auto (sharp while working, light while idle: fastest) [default] / Low (about 70 tokens a frame) / High (about 280 tokens a frame, reads small text).
+    • Draw a coordinate grid on the frames: ON. "A faint grid with numbers every 100 units (0 to 1000 across the frame) helps the model read positions."
+    • Let the assistant comment on what it sees: OFF. "Only Gemini 4 Live takes this."
+Assistant
+    • Thinking: Minimal (fastest) [default] / Low / Medium / High (slowest, plans ahead). When the model does not take a thinking level, show "This model does not take a thinking level; the setting is left out."
+    • Guide mode: teach instead of doing: OFF. "The assistant explains and draws on the screen, and waits for you to act."
+    • Look before speaking: ON. "The assistant says that something is done only after it has seen it on a fresh screenshot. Words it starts to say while its own action is still running are not played."
+Long tasks
+    • Keep long tasks going on their own: ON. "For a big job the assistant makes a to-do list. When it stops before the list is done, it is reminded of the next step; without this it waits for you."
+    • Longest time for one task: slider 5–480 min, default 45.
+    • Longest time for watching the screen: slider 5–480 min, default 120. Hint: "When you ask for something to be done whenever something new appears (for example: answer every new question in a Telegram chat), the assistant watches the screen and acts on its own, without waiting for your voice. Keep that app in front; say "stop watching" or press Stop to end it."
+    • Quiet: no talking while apps and files are handled: ON. "The assistant waits for quick tools (opening apps, files, the task list) instead of talking over them. Works when Thinking is Minimal."
+    • Button Reports (Part 4).
+Memory and routines: the memory screen (Part 4).
+Touch and typing
+    • Action speed: Deliberate (easy to follow, slower) / Balanced [default] / Fast (no pauses).
+    • Pointer speed: slider 0.25×–3.0×, default 1.0×.
+    • Show the assistant's own pointer: ON. "A coloured pointer shows where the assistant taps."
+    • Pointer look: Skydive (blue and violet, with an AI sparkle) [default] / Sunset (orange and pink) / Mint (green and teal) / Classic (white and black). Shows a live preview (Part 12.3) and is disabled while the pointer is off.
+    • Pull taps onto the control at or next to the point: ON. "Uses the accessibility tree to find the exact rectangle of a button, also when the point is a little beside it."
+    • Check every tap and re-aim the ones that miss: ON. "After the last tap of a step the screen is compared. When nothing changed, the model is shown a zoomed view of the area, and the point it gives is tapped."
+    • Stop when I touch the screen: ON. "The assistant hands control back as soon as you touch the screen while it acts."
+    • Ask before closing apps: ON. "Off: the assistant closes apps and tabs as soon as you ask, without asking "are you sure?". It still asks when an app wants to know whether to save your work."
+    • Ask before deleting or paying: ON. "Deleting or replacing files and pressing buttons such as Pay, Buy or Place order wait until you have said yes."
+Voice
+    • Speakers and microphone: Echo cancellation (you can interrupt by speaking) [default] / Shut the microphone while it speaks (safest) / Off.
+    • I can interrupt the assistant by speaking: ON. Disabled in the "Shut the microphone" mode. "With this off, the assistant finishes what it is saying."
+    • Reply speed: Quick (answers 0.5 s after you stop) [default] / Normal (Google's default, about 0.8 s) / Patient (waits through long pauses).
+    • Button Test microphone: a live level meter for 5 s, then "The microphone hears you." or "The microphone hears nothing."
+    • Use the headset or Bluetooth microphone when one is connected: ON.
+    • Let Android clean up the microphone: OFF. "Adds Android's noise suppression and automatic gain. Takes effect the next time a session starts."
+App
+    • Show the floating control bubble: ON. "A small bar over other apps with Stop, Mute and Open app."
+    • Go to the home screen when the session starts: ON.
+    • Theme: Follow system [default] / Dark / Light.
+    • Permissions: opens the Setup screen (Part 3).
+    • Share session log: a share intent for the log (Part 13).
+
+PART 6 — Gemini Live API (exact protocol)
+6.1 Endpoint
+wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=<API_KEY>
+Send JSON in text frames. The server may answer with text frames or with binary frames that contain UTF-8 JSON; parse both.
+6.2 Model capabilities (by the lower-cased, trimmed model name)
+Model name	Capabilities
+starts with gemini-4-live (and does not contain translate)	async tools, thinking level, voice languageCode, proactivity, context updates, per-frame media resolution
+starts with gemini-3.8-live	async tools and languageCode only
+anything else	none of these optional fields
+
+6.3 Setup (the first message after the socket opens)
+{
+  "setup": {
+    "model": "models/gemini-4-live",
+    "generationConfig": {
+      "responseModalities": ["AUDIO"],
+      "speechConfig": {
+        "voiceConfig": { "prebuiltVoiceConfig": { "voiceName": "<Voice>" } },
+        "languageCode": "<Voice language>"
+      },
+      "thinkingConfig": { "thinkingLevel": "MINIMAL" },
+      "mediaResolution": "MEDIA_RESOLUTION_HIGH"
+    },
+    "systemInstruction": { "parts": [ { "text": "<Appendix A, filled in>" } ] },
+    "tools": [ { "functionDeclarations": [ "<Part 10, each with a behavior>" ] } ],
+    "inputAudioTranscription": {},
+    "outputAudioTranscription": {},
+    "contextWindowCompression": { "slidingWindow": {} },
+    "sessionResumption": { "handle": "<the last handle>" },
+    "realtimeInputConfig": {
+      "activityHandling": "NO_INTERRUPTION",
+      "automaticActivityDetection": { "silenceDurationMs": 500, "endOfSpeechSensitivity": "END_SENSITIVITY_HIGH" }
+    },
+    "proactivity": { "proactiveAudio": true, "proactiveVideo": true }
+  }
+}
+Field rules:
+    • speechConfig: only when Voice is set, or Voice language is set and supported.
+        ◦ voiceConfig only with a Voice.
+        ◦ languageCode only when it is set and the model supports it.
+    • thinkingConfig: only when the model supports thinking. The value is MINIMAL, LOW, MEDIUM or HIGH from Settings.
+    • mediaResolution: MEDIA_RESOLUTION_LOW for Frame detail Low, otherwise MEDIA_RESOLUTION_HIGH.
+    • behavior: for models with async tools, add it to every function declaration.
+        ◦ "BLOCKING" when Quiet is ON, Thinking is Minimal and the tool is in the quiet list (Part 10).
+        ◦ "NON_BLOCKING" otherwise.
+    • sessionResumption: always send it. It holds handle only when an earlier connection of this session gave one.
+    • realtimeInputConfig
+        ◦ activityHandling: "NO_INTERRUPTION" only when the user cannot interrupt: the interrupt toggle is off, or the echo mode is "Shut the microphone".
+        ◦ automaticActivityDetection from Reply speed: Quick → silence 500 ms with END_SENSITIVITY_HIGH; Normal → leave it out; Patient → silence 1300 ms with END_SENSITIVITY_LOW.
+        ◦ Leave out realtimeInputConfig when it would be empty.
+    • proactivity: only for gemini-4-live, with "Let the assistant comment" ON.
+6.4 Client → server messages
+    • Microphone audio: PCM 16-bit little-endian, mono, 16 kHz, in chunks of 40 ms (1280 bytes): {"realtimeInput":{"audio":{"data":"<base64>","mimeType":"audio/pcm;rate=16000"}}}
+    • On mute, once: {"realtimeInput":{"audioStreamEnd":true}}
+    • Screen frame: {"realtimeInput":{"video":{"data":"<base64 JPEG>","mimeType":"image/jpeg"}}}
+        ◦ A light frame adds "mediaResolution":"MEDIA_RESOLUTION_LOW" inside realtimeInput. Light frames are only sent with Auto detail while idle, and only to gemini-4-live.
+    • Text (typed user messages and messages from the app: reminders, watch wake-ups, Stop): {"realtimeInput":{"text":"..."}}
+    • Zoomed picture with a question (Part 9.6), as a complete turn: {"clientContent":{"turns":[{"role":"user","parts":[{"text":"..."},{"inlineData":{"mimeType":"image/jpeg","data":"<base64>"}}]}],"turnComplete":true}}
+    • Tool result: {"toolResponse":{"functionResponses":[{"id":"<call id>","name":"<tool>","response":{"result":"<text>","scheduling":"WHEN_IDLE"}}]}}
+        ◦ Add scheduling only when the model has async tools, Thinking is Minimal and the tool was declared NON_BLOCKING.
+        ◦ draw_annotation and clear_annotations use "SILENT"; every other tool uses "WHEN_IDLE".
+    • New system instruction during a session (task list, memory, watch or instruction-related settings changed)
+        ◦ Send it only when the text really changed, debounced by 1.2 s.
+        ◦ gemini-4-live: {"contextUpdate":{"systemInstruction":{"parts":[{"text":"..."}]}}}
+        ◦ Other models keep the new text for the next connection.
+6.5 Server → client messages
+Several of these may arrive in one message.
+    • setupComplete: the session is ready. Show the notice "Connected. Say what you want done." and send a first frame.
+    • serverContent.modelTurn.parts[]
+        ◦ inlineData.data is base64 PCM16 mono 24 kHz audio to play.
+        ◦ text is assistant text. Ignore parts with "thought": true.
+    • Transcriptions
+        ◦ serverContent.outputTranscription.text: what the assistant says.
+        ◦ serverContent.inputTranscription.text: what the user said. The first piece after a pause starts a new user turn.
+    • serverContent.interrupted: true: the user interrupted. Stop and flush playback at once.
+    • serverContent.turnComplete: true or serverContent.interactionStatus: "IDLE": the assistant's turn is over.
+    • toolCall.functionCalls[]: each is {id, name, args}. Run the tools (Part 10).
+    • toolCallCancellation.ids[]: cancel those tools and do not reply to them.
+    • sessionResumptionUpdate: with resumable: true and a newHandle, keep the handle.
+    • goAway.timeLeft: the server will close soon. Reconnect now with the handle.
+    • usageMetadata.totalTokenCount: write it to the log.
+    • voiceActivity.type: ACTIVITY_START / ACTIVITY_END. The user started or stopped speaking; on start, send a sharp frame.
+    • error.message: show it as an error notice.
+6.6 Connection lifecycle
+    • Start: open the socket, send the setup and wait up to 15 s for setupComplete. On timeout show "Gemini did not answer. Check the API key and the internet connection." Then stream microphone audio and frames.
+    • Reconnect on goAway, or when the socket closes without the user ending the session.
+        ◦ The reconnect is seamless: the same session keeps its chat, task and watch.
+        ◦ Use the last resumption handle. Retry after 1, 2, 4 and 8 s, then give up.
+        ◦ Show the badge "Reconnecting…".
+        ◦ Send a fresh frame after the new setupComplete.
+        ◦ Results of tools started on the old connection are dropped.
+    • Light frames refused: if the server closes with an error that mentions mediaResolution, stop sending light frames for the rest of the session and reconnect.
+    • API key errors: errors that mention the API key, or close code 1008 with such a message, end the session with that error. Do not retry.
+    • Keep-alive: the server closes a connection after about 2 minutes without client messages. Microphone audio and the frame keep-alive (Part 8.3) prevent that.
+
+PART 7 — Audio
+    • Capture
+        ◦ AudioRecord, 16 kHz, mono, PCM16, read in 40 ms chunks on its own thread.
+        ◦ Source VOICE_COMMUNICATION in Echo cancellation mode: attach AcousticEchoCanceler. With "Let Android clean up" on, also attach NoiseSuppressor and AutomaticGainControl when available.
+        ◦ Source MIC in the other modes.
+        ◦ With the headset toggle on, prefer a connected headset or Bluetooth microphone.
+    • Playback
+        ◦ Streaming AudioTrack, 24 kHz, mono, PCM16.
+        ◦ In Echo cancellation mode use USAGE_VOICE_COMMUNICATION and MODE_IN_COMMUNICATION, so the echo canceller has the reference.
+        ◦ Route the sound to the loudspeaker: setCommunicationDevice(speaker) on API 31+, setSpeakerphoneOn(true) on API 30. If a headset or Bluetooth device is connected, use it. Never use the earpiece.
+        ◦ In the other modes use USAGE_ASSISTANT on the normal output.
+    • Interruptions: on interrupted, pause and flush the track at once. Stop also flushes it.
+    • Echo modes
+        ◦ Echo cancellation: the microphone stays open while the assistant speaks, so the user can interrupt.
+        ◦ Shut the microphone while it speaks: no microphone chunks are sent while audio plays, nor for 300 ms after.
+        ◦ Off: the raw microphone is always sent.
+    • Silence detector: after 5 s of chunks that are exactly zero, show the warning "The microphone sends only silence. Check that it is not muted or used by another app."
+    • Meters: smoothed RMS levels feed the two meters.
+    • Mute: stop sending microphone audio and send audioStreamEnd once. Unmute resumes.
+
+PART 8 — Screen frames
+8.1 Capture
+    • Call AccessibilityService.takeScreenshot(Display.DEFAULT_DISPLAY, executor, callback).
+    • Turn the result into a bitmap with Bitmap.wrapHardwareBuffer(result.hardwareBuffer, result.colorSpace), copy it to an ARGB_8888 software bitmap, and close the buffer.
+    • Android allows about one screenshot every 333 ms. On ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT, retry after 350 ms.
+    • Protected (secure) windows come out black; the instruction tells the model what that means.
+8.2 Encoding
+    • Scale the screenshot so the longer side is at most 1280 px, keeping the aspect ratio (1080×2400 becomes 576×1280).
+    • With the grid setting on, draw the coordinate grid:
+        ◦ Thin, semi-transparent lines every 100 units of the 0–1000 grid, in both directions.
+        ◦ Small labels (100 … 900) along the top and left edges, in white with a dark outline, so they are readable on any background.
+    • Encode as JPEG, quality 75, then base64 (NO_WRAP).
+8.3 When frames are sent
+    • The loop
+        ◦ The loop checks every 250 ms. A frame goes out when the screen changed and the rate allows it:
+            ▪ Every second: at least 1 s since the last frame.
+            ▪ Every 2 seconds: at least 2 s.
+            ▪ Only after actions: only after actions and when a tool asks for one.
+        ◦ In every mode, send a frame at least every 10 s even when nothing changed (keep-alive).
+    • What counts as a change
+        ◦ Compare with the last frame sent. Sample every 4th pixel in both directions.
+        ◦ A sample differs when any colour channel differs by more than 24.
+        ◦ The screen changed when more than 0.05 % of the samples differ.
+        ◦ Leave out the rectangle of the floating bubble, which animates.
+    • After an action that may change the screen
+        ◦ Wait until the screen settles: two captures in a row are equal, at most 600 ms.
+        ◦ With "Send a fresh frame right after actions" ON, send a fresh sharp frame BEFORE the tool response, and add "A new screenshot follows. Use its coordinates for the next actions." to the result.
+        ◦ Never send two frames less than 250 ms apart.
+    • Frame detail Auto
+        ◦ Frames are sharp while something happens: the user spoke or typed, the assistant spoke, or a tool ran (each within the last 20 s), or a long task is running, or a watch wake-up is being handled.
+        ◦ Frames are light (per-message MEDIA_RESOLUTION_LOW, gemini-4-live only) while the session is idle.
+        ◦ When the user starts speaking (voiceActivity ACTIVITY_START, or a jump in the local microphone level) or sends a typed message, send a sharp frame at once, keeping the 250 ms gap.
+8.4 Preview
+The in-app preview shows the latest frame sent and the points the assistant acted on.
+
+PART 9 — The accessibility service: touch, typing, reading
+9.1 Coordinates
+    • Every position the model gives is on a 0–1000 grid over the newest frame.
+    • Convert to screen pixels with px = round(x/1000 × (width−1)) and py = round(y/1000 × (height−1)). Use the real display size from WindowManager.currentWindowMetrics.bounds.
+    • A value outside 0–1000 is an error with a clear message.
+9.2 Gestures (dispatchGesture)
+    • Tap: a 50 ms stroke.
+    • double_tap: two taps 100 ms apart.
+    • long_press: 600 ms by default.
+    • swipe: from (x, y) to (x2, y2) over 300 ms by default.
+    • scroll: a swipe through the middle of the screen, or through (x, y) when given.
+        ◦ direction: down shows what is below, so the finger moves up.
+        ◦ amount counts steps of 1/6 of the screen (default 3).
+    • drag: press 500 ms, then move to (x2, y2) over 600 ms, using continued strokes.
+    • Completion: wait for onCompleted. onCancelled means the user touched the screen (9.8).
+    • No accidental double taps: a tap within 4 px of the previous tap, sooner than the double-tap timeout, first waits ViewConfiguration.getDoubleTapTimeout() + 60 ms.
+    • Own controls: never tap inside the floating bubble or on this app's own screens. Refuse with: "Not done: the point (x, y) is on Skydive Live's own control. Open the app you mean first, then use the coordinates from the new screenshot."
+    • Action speed: pauses between the actions of a batch are 400 ms (Deliberate), 150 ms (Balanced) or 0 (Fast).
+9.3 Typing and keys
+    • Typing (type)
+        ◦ Find the focused editable node with findFocus(FOCUS_INPUT). If there is none and the action has x/y or a target, tap there first and look again.
+        ◦ Set the text with ACTION_SET_TEXT: added to the existing text by default, replacing it when replace is true.
+        ◦ If that fails, put the text on the clipboard, use ACTION_PASTE, then restore the user's clipboard.
+        ◦ With Deliberate speed, set the text word by word, about 60 ms apart, so the user can follow.
+        ◦ Result line: type "…" — ok (N characters typed).
+    • Keys (press)
+        ◦ back, home, recents, notifications and quick_settings are global actions.
+        ◦ enter is ACTION_IME_ENTER on the focused field. If it is not available, return an error telling the model to tap the send or search button instead.
+        ◦ select_all is ACTION_SET_SELECTION from 0 to the text length.
+        ◦ copy, cut and paste are node actions; clear sets the text to "".
+9.4 Node search
+Used by tap_element, fill_form, read_screen_text, wait_for and the tap checks.
+    • Where: walk the interactive windows, topmost first and leaving out this app's own windows, or rootInActiveWindow.
+    • For every visible node, collect:
+        ◦ Role from the class name:
+Class	Role
+Button, ImageButton	button
+EditText	field
+CheckBox	checkbox
+Switch, ToggleButton	switch
+RadioButton	radio
+tab	tab
+Spinner	combo
+menu item	menu
+item of a list or collection	item
+clickable link	link
+anything else	text
+          
+        ◦ Name: text, else contentDescription, else hintText, else the text of the labeledBy node, else the last part of viewIdResourceName with _ turned into spaces.
+        ◦ Value: for EditText its text. A password field (isPassword) shows "(hidden)".
+        ◦ States: enabled, checked, selected, focused.
+        ◦ Position: the bounds on screen and the centre on the 0–1000 grid.
+    • Matching: case-insensitive, ignoring extra spaces and punctuation. Compare Bengali in Unicode NFC.
+    • Ranking: exact > starts with > contains > contains every word.
+9.5 Pull taps onto the control (setting ON)
+For a tap with a target, find the node under the point:
+    • It matches the target: tap the centre of its clickable rectangle.
+    • A node whose name matches lies within 30 grid units: tap its centre instead, and say so in the result ("moved onto "Send"").
+    • The node under the point has a clearly different name and no match is near: do NOT tap. Ask the "wrong control" zoom question (9.6).
+9.6 Tap check and zoomed questions (setting ON; answered with correct_point)
+    • When: after the last tap of a phone_actions batch, or after a tap_element, wait for the screen to settle and compare it with the frame from before. Ask only if nothing changed.
+    • The picture
+        ◦ Crop a square around the point: 1/4 of the screen's shorter side, at least 300 px, kept inside the screen.
+        ◦ Scale it to 768 px and draw a red crosshair at the tapped point plus the 0–1000 grid of the crop.
+        ◦ Send it as a clientContent turn (6.4) with the "no change" question (Appendix B9), numbered "Question N".
+    • The answer
+        ◦ Wait up to 20 s for correct_point.
+        ◦ An answer to an older question number gets: "That answer is for question N, which is no longer waiting. Look at the newest picture and answer question M."
+        ◦ found=false: the result says the tap changed nothing and the model must try another way.
+        ◦ x/y: map the point from the crop grid to the screen, tap there once and report.
+    • Wrong control: the same flow, asked before the tap (9.5).
+    • refine_point(x, y, target): shows the same kind of zoom around the guess and returns the exact position on the 0–1000 grid of the frame. It does not tap.
+9.7 The app in front
+    • Track the package of the foreground app from TYPE_WINDOW_STATE_CHANGED events, ignoring this app, the system UI and the keyboard.
+    • Keep the app's label as well.
+9.8 Stop when I touch the screen (setting ON)
+    • The user took over when, while the assistant is acting:
+        ◦ one of our gestures is cancelled (onCancelled);
+        ◦ a TYPE_TOUCH_INTERACTION_START or TYPE_VIEW_CLICKED event arrives that our own gesture did not cause;
+        ◦ or the user scrolls by themselves.
+    • Then:
+        ◦ Stop all actions at once (11.8, without speaking).
+        ◦ Show the warning "You touched the screen, so the assistant stopped and handed control back."
+        ◦ Tell the model: "The user touched the screen, so you stopped. Wait for their next instruction without speaking."
+
+PART 10 — Tools
+10.1 Execution model
+    • Answered at once, on the engine thread: start_task, update_task, ask_user, finish_task, remember, forget, save_routine, run_routine, watch_screen, correct_point.
+    • Jobs: every other tool.
+        ◦ Jobs run one at a time, in order, on a background worker; a call that arrives meanwhile waits in the queue.
+        ◦ Timeouts: phone_actions 60 s, wait_for 16 s, others 30 s.
+        ◦ Jobs can be cancelled (by toolCallCancellation or Stop).
+        ◦ When a job finishes, send the fresh frame (if any) first, then the tool response.
+    • Records: every call and its result becomes a tool card in the chat and a line in the log (Part 13).
+    • Quiet list (declared BLOCKING when Quiet is ON and Thinking is Minimal): open_app, list_apps, close_app, open_path, list_folder, search_files, read_text_file, write_text_file, create_folder, copy_path, move_path, delete_path, read_screen_text, start_task, update_task, ask_user, finish_task, open_url, wait_for, clipboard, remember, forget, save_routine, run_routine, watch_screen.
+    • Results are plain text for the model: say exactly what happened, and on failure why and what to do instead.
+    • Declarations: use the descriptions below word for word; parameters are JSON-schema properties.
+10.2 Declarations and behaviour
+1. phone_actions
+    • Description: "Runs touch and typing actions on the user's phone screen, in order. Use it for everything on screen: tapping buttons, typing into fields, scrolling, swiping, dragging, long presses and the keys back, home, recents, notifications and enter. Send only the actions of the next visible step (usually 1 to 3), then wait for the result and the fresh frame that follows, and check that the step worked before deciding what comes next."
+    • Parameters:
+        ◦ goal (string): "A few words saying what this batch does."
+        ◦ actions (array, required) of objects:
+            ▪ type (enum: tap, double_tap, long_press, swipe, scroll, drag, type, press, wait; required)
+            ▪ x, y (numbers on the 0–1000 grid of the newest frame)
+            ▪ x2, y2 (end point for swipe and drag)
+            ▪ text (for type)
+            ▪ replace (boolean, for type: replace the field's text instead of adding to it)
+            ▪ key (enum: back, home, recents, notifications, quick_settings, enter, select_all, copy, cut, paste, clear)
+            ▪ direction (enum: up, down, left, right; for scroll: which way the content moves into view)
+            ▪ amount (scroll steps, default 3)
+            ▪ ms (long press and swipe duration; wait time, at most 10000)
+            ▪ target (string): "For tap, double_tap, long_press and type: always give it. A few words naming what you tap, the text on the button or control if it has any. The tap is checked against this name."
+    • Behaviour: Part 9, plus the pay gate (11.4) on targets.
+    • Result: one line per action, for example:
+      phone_actions: all 2 actions completed in 340 ms.
+1. tap (500, 820) — ok (on "Send")
+2. type "Hello" — ok (5 characters typed)
+A new screenshot follows. Use its coordinates for the next actions.
+      On failure: which action failed and why, and that the rest did not run.
+2. correct_point
+    • Description: "Answers a zoomed view of the screen that was shown to you: the position of the thing to tap on the 0–1000 grid of that picture, or found=false when it is not in the picture. Call it as soon as a zoomed view is shown, and call nothing else."
+    • Parameters: x, y (required); found (boolean): "False when the thing is not in the picture, or when the tap already did its work."; question (number): "The number of the question shown to you with the picture: copy it from the question."
+3. refine_point
+    • Description: "Gives you the exact position of a control on the screen. Call it with your best guess of where the control is, and the control's name: you are shown a zoomed view of that area and the answer is the position on the 0–1000 grid of the screen frame, which you then tap with phone_actions. Use it when a tap at a point did not work, when the result says not to tap a point again, or before tapping something small."
+    • Parameters: x, y (required), target.
+4. tap_element
+    • Description: "Taps a control by its name, found in the accessibility tree of the screen: a button, link, checkbox, switch, radio button, tab, menu item, list item or field. Exact, with no coordinates and no zoom. Use it whenever the control shows a name or text. When several controls have that name, give role, or nth (1 = the first from the top). If nothing matches, the answer lists the closest names."
+    • Parameters: name (required); role (button, link, checkbox, switch, radio, tab, menu, item, field, combo); nth.
+    • Behaviour
+        ◦ Use ACTION_CLICK on the node, or on its nearest clickable ancestor. Otherwise tap its centre with a gesture.
+        ◦ If the screen did not change, tap the centre with a gesture once more.
+        ◦ A disabled control is reported, not tapped: "the button "X" is disabled (greyed out)".
+        ◦ A name with a paying word is gated (11.4).
+        ◦ Result: tap_element: the button "Send" is at (512, 930). Tapped.
+    • No match: list up to 15 of the closest names, then append Appendix B5. Leave B5 out when the control is disabled, or when nth is higher than the number of matches.
+5. fill_form
+    • Description: "Fills several fields of a form in one call, each found by its label in the accessibility tree of the screen. A text field gets the value (its old text is replaced); a checkbox or switch is turned on with true and off with false; a drop-down is opened and the option with that text is chosen. Much faster than one call per field. It never submits: press the submit button afterwards with tap_element."
+    • Parameters: fields (array, required) of {label, value}, in screen order.
+    • Finding a field by its label: hint text, contentDescription, labeledBy, the nearest text just above or to the left of the field, or the view id.
+    • Result: for example fill_form: filled 3 fields: "Full name", "E-mail", "I agree" on. "Send me news" was already off. Then, when something is missing, Not found by the accessibility API: "Phone". followed by Appendix B6. It always ends with " The form was not sent."
+6. read_screen_text
+    • Description: "Reads the screen from the accessibility tree of Android: its buttons, links, fields with their values, checkboxes and switches, list items and text, each with its exact position on the 0–1000 grid of the newest frame. Use it to read text exactly (messages, questions and answers on a web page, results, labels, small print), to get the exact position of a control before you tap it, and whenever the frame is hard to read. Give query to list only the items that contain those words."
+    • Parameters: query; x, y (optional: read the window at that point, for example a dialog).
+    • Output: one line per item, for example - button "Send" at (912, 930) or - field "Message" = "Hello" at (500, 930). At most 6000 characters.
+    • Low text: if fewer than 3 items have a name, append Appendix B7.
+7. wait_for
+    • Description: "Waits until the screen is ready instead of acting too early: until a text appears on the screen (or, with gone = true, disappears, like a loading message), or, without text, until the screen stops changing. Call it after a tap or open_url that loads a page or opens an app. Returns as soon as the screen is ready, with a fresh screenshot."
+    • Parameters: text, gone (boolean), seconds (1–15, default 8).
+    • Behaviour: check every 300 ms.
+    • Result: for example wait_for: "Inbox" appeared after 1.2 s., or a clear timeout message.
+8. open_app
+    • Description: "Opens an app installed on the phone, or brings it to the front when it is already open. Give its name as the phone shows it (for example YouTube, WhatsApp, Telegram, Chrome, Settings, Camera). If no app matches, the answer lists the closest names."
+    • Parameters: name (required).
+    • Behaviour
+        ◦ Match the name against the launcher labels with the ranking of 9.4.
+        ◦ Start the app's launch intent with FLAG_ACTIVITY_NEW_TASK.
+        ◦ Wait up to 5 s until it is in front and the screen changed.
+        ◦ Result: "YouTube" is open and in front.
+9. list_apps
+    • Description: "Lists the apps installed on the phone that can be opened, and says which app is in front now. Give query to list only the apps whose name contains it."
+    • Parameters: query.
+10. close_app
+    • Description: "Closes an app: removes it from the recent apps, the way the user swipes it away. Match it by its name. Unsaved work in that app may be lost, so say what you are closing first if the user did not ask for it."
+    • Parameters: name (required).
+    • Behaviour
+        ◦ Gated by "Ask before closing apps" (11.4).
+        ◦ Press home, then open recents and wait 700 ms.
+        ◦ Find the card whose node text or description contains the app's label. Use its close or dismiss action if one exists; otherwise swipe the card up.
+        ◦ Wait 600 ms, read recents again and check that the card is gone. Then press home.
+    • Results: Appendix B8. Never answer "Closed" before the check confirmed it.
+11. open_url
+    • Description: "Opens a web page in the user's default browser, straight at the address: faster and more reliable than tapping the address bar and typing. Use it for every website, and to search the web: open a search page such as https://www.google.com/search?q=your+words or https://duckduckgo.com/?q=your+words, then read the results with read_screen_text. Only http and https addresses."
+    • Parameters: url (required).
+    • Address rules
+        ◦ Without a scheme, add https://.
+        ◦ Accept only http and https; refuse file:, javascript:, mailto:, intent: and every other scheme.
+        ◦ Encode spaces as %20 and " as %22.
+    • Behaviour
+        ◦ The same address within 10 s is not opened again: "Already opened … a moment ago: look at the newest frame."
+        ◦ Open it with an ACTION_VIEW intent and wait up to 5 s for the screen to change.
+12. open_path
+    • Description: "Opens a file in the phone's storage with the app Android uses for it (a picture in the gallery, a PDF in a PDF reader)."
+    • Parameters: path (required).
+    • Behaviour: use a FileProvider URI with the MIME type from the file extension.
+13–20. File tools
+    • Paths: absolute, inside /storage/emulated/0 (for example /storage/emulated/0/Download/notes.txt).
+    • Permission: they need All files access. Without it, every file tool answers: "File access is not allowed yet. Ask the user to allow "All files access" for Skydive Live (Settings > Permissions in the app)."
+Tool	Description	Parameters
+list_folder	"Lists the files and folders in a folder." Folders come first, with size and date.	path
+search_files	"Finds files and folders whose name contains the given text, starting in a folder." At most 200 results.	folder, query, recursive (default true)
+read_text_file	"Reads a text file and returns its text."	path, max_chars (default 20000)
+write_text_file	"Writes text to a file. An existing file is replaced unless append is true." Replacing an existing file is gated (11.4).	path, text, append
+create_folder	"Creates a folder, together with any missing parent folders."	path
+copy_path	"Copies a file or a whole folder."	from, to
+move_path	"Moves or renames a file or a whole folder."	from, to
+delete_path	"Deletes a file or folder for good. Say what will be deleted and get the user's yes first, then call this with confirm set to true. A folder needs recursive set to true." Gated (11.4).	path, confirm (required), recursive
+
+21. draw_annotation
+    • Description: "Draws on top of the user's screen to show or teach something: a rectangle or circle around a control, an arrow that points at it, and a short label. Coordinates are positions on the 0–1000 grid of the newest screen frame. The drawing fades after a few seconds."
+    • Parameters: shape (rect, circle, arrow); x, y, x2, y2 (required); label; color (red, yellow, green, blue); seconds (default 8).
+22. clear_annotations
+    • Description: "Removes every drawing from the screen."
+23. start_task
+    • Description: "Starts a long task. Call it first when the request needs many steps, several pages or screens, or research: for example answering the questions of a website page after page, signing up somewhere and setting things up, filling in long forms, finding and comparing information online, anything that goes on until something is finished. Do not use it for short requests that take one to about five actions (open an app or a page, tap or type something): do those directly. The app keeps the list on the screen and in your instructions, so it is never forgotten, and reminds you of the next step until you call finish_task."
+    • Parameters: goal ("The whole task in one sentence, in the user's words."); steps (array of strings: "The steps in order, a few words each (at most 20). Steps you cannot know yet, like the pages to come, are added later with update_task.").
+24. update_task
+    • Description: "Updates the list of the long task: mark the step you just finished, save something you must remember for later (an answer, a result with its link, a name), add steps you discovered, re-plan, or pause when the user asks you to wait. Call it after every finished step; it is answered at once."
+    • Parameters:
+        ◦ completed (number)
+        ◦ note ("Something to remember for the rest of the task: findings with their links, answers, account names. Never passwords.")
+        ◦ add_steps (array)
+        ◦ replace_steps (array: "A new plan: replaces every step that is not done yet.")
+        ◦ skip (number)
+        ◦ current (number)
+        ◦ pause (boolean)
+        ◦ resume (boolean)
+25. ask_user
+    • Description: "Asks the user something you cannot decide or find out yourself, and pauses the long task until they answer: details only they know (which account, name, address or option to use), a password, a captcha or a code sent to them, a choice that is clearly theirs, or a yes before something that cannot be undone (submitting, sending, paying, deleting). Say the question out loud in one short sentence as well. Never ask about things you can decide yourself."
+    • Parameters: question (required).
+26. finish_task
+    • Description: "Ends the long task. Call it when every step is done and the newest frame shows the result, or when the task cannot be finished. While steps are still open the first call is refused with the list. Give the result in summary: for research the full answer with names, numbers and links. Then tell the user the outcome in one or two short sentences."
+    • Parameters: success (boolean), summary (string), both required.
+27. remember
+    • Description: "Saves a fact or preference about the user for every future session: their name, e-mail address, favourite apps, how they like things done. Call it when the user says remember, or tells you something lasting about themselves. Never passwords, PINs, codes or card numbers. Answered at once."
+    • Parameters: fact (required: "One short sentence, for example: The user's e-mail address is name@example.com.").
+28. forget
+    • Description: "Removes a saved fact when the user asks you to forget it. Answered at once."
+    • Parameters: number ("The number of the fact in the list in your instructions.") or fact ("Or some words of the fact to remove.").
+29. save_routine
+    • Description: "Saves a routine: a named list of steps that can be run again later, for example a morning routine, or the steps of a task the user wants repeated. A routine with the same name is replaced. Answered at once."
+    • Parameters: name, steps (at most 20), both required; goal.
+30. run_routine
+    • Description: "Runs a saved routine: it starts a long task with the routine's steps, which you then work through as usual. Use it when the user asks for a routine by name. Answered at once."
+    • Parameters: name (required).
+31. clipboard
+    • Description: "With text: puts the text on the clipboard so that the user can paste it anywhere (a result, a list, an address). Without text: reads what is on the clipboard, when the user says they copied something (Android allows this only while this app is in front)."
+    • Parameters: text.
+    • Reading in the background: answer "Android does not let the app read the clipboard while another app is in front. Ask the user to paste the text into the chat box of Skydive Live instead."
+32. watch_screen
+    • Description: "Keeps watching the screen for a standing job and wakes you whenever it changes, so that you act on new things by yourself without the user asking again: answer every new message or question in a chat, react when a download, upload or render finishes, when a price, a status or a page changes, when an e-mail arrives. Call it once the screen is ready (the app and the chat open and in front) and you have handled what is already there. While it runs the app sends you a message each time the watched app changes: then look at the newest frame and act. Call it with stop = true when the user says to stop. Answered at once."
+    • Parameters:
+        ◦ goal ("What to do whenever something new appears, in one sentence, for example: answer every new question from Rahim in Telegram and send the answer.")
+        ◦ look_for ("Optional: what counts as new, for example: a new message from Rahim.")
+        ◦ app ("Optional: the name of the app to watch. Leave it out to watch the app in front; screen watches the whole screen whatever app is in front.")
+        ◦ minutes ("Optional: how long to keep watching, 1 to 480 minutes. Leave it out for the user's setting.")
+        ◦ stop ("true ends the watching.")
+    • Behaviour: Part 11.7.
+
+PART 11 — The session brain
+11.1 State
+The engine keeps:
+    • whether the assistant is speaking (its audio is playing);
+    • a user-turn counter and the last user message;
+    • the running and queued jobs, and the pending zoom question;
+    • the reminder count (nudges), and whether the assistant's last words ended with "?";
+    • the time of the last activity, and when the assistant last stopped speaking.
+A new user turn starts with the first piece of user transcription after a pause, or with a typed message. A new user turn resets the reminders.
+11.2 Chat
+    • User text comes from inputTranscription; assistant text from outputTranscription, or from text parts.
+    • Pieces less than 1.5 s apart are merged.
+    • Typed messages appear as user bubbles and are sent as realtimeInput.text.
+11.3 Look before speaking (setting ON and Guide mode OFF)
+    • The hold is on while it is already on for this turn, or while any job of the current user turn on the current connection is still running. Drawing tools don't count.
+    • While held
+        ◦ Incoming assistant audio is dropped: it is not played and does not start the "speaking" state.
+        ◦ Assistant transcript text is collected silently and not shown.
+        ◦ Log once: "speech held back: the assistant began to speak before its action had finished".
+    • The hold ends at turnComplete/IDLE, interrupted, a new user turn or typed message, Stop, or a closed connection. Then log held-back speech dropped (<why>): "<text>" and discard that text.
+    • Telling the model: if anything was held in a turn, append Appendix B2 to the result of that turn's last job.
+    • Words spoken before the first job started are played normally.
+11.4 Confirmation gates
+    • Gated calls
+        ◦ close_app, when "Ask before closing apps" is ON.
+        ◦ When "Ask before deleting or paying" is ON: delete_path; write_text_file that would replace an existing file (append false and the file exists); phone_actions with a tap target, and tap_element with a name, that contain a paying word.
+    • Paying words (whole words, case-insensitive): pay, payment, purchase, buy, checkout, donate, transfer, পেমেন্ট, কিনুন, পরিশোধ. Phrases: place order, check out, order now, complete order, confirm order, send money, অর্ডার করুন, টাকা পাঠান.
+    • When a gated call arrives and the user has not agreed since: do not run it, reply at once with the refusal (Appendix B1), and remember the current user-turn number (only on the first refusal).
+    • The call goes through when the user spoke at least one new turn since the refusal, and that last user message is affirmative.
+        ◦ Affirmative words (whole words): yes, yep, yeah, yup, ok, okay, sure, proceed, affirmative, correct, confirm, ha, ji, haan, hae, হ্যাঁ, হ্যা, হাঁ, জি, জ্বি, ঠিক.
+        ◦ Affirmative phrases: go ahead, go on, do it, do that, that's right, yes please, thik ache, kore dao, ঠিক আছে, হ্যাঁ কর.
+        ◦ But not if the message contains a negation: no, not, don't, dont, never, stop, cancel, wait, nope, nah, না, নয়, থামো, na, thamo. A refusal anywhere wins.
+    • After the call ran, the agreement is used up.
+    • delete_path also needs its own confirm: true argument.
+11.5 Long tasks
+    • Data: goal; steps (text, state: to do / now / done / skipped); notes; status (Running, Waiting, Paused, Done, Failed); reason; start time; seconds worked; summary.
+    • Tool semantics
+        ◦ start_task replaces an unfinished task.
+        ◦ update_task changes the list as described in Part 10.
+        ◦ ask_user sets the status to Waiting with the question (shown in the task card and in the chat). The next user turn sets it back to Running.
+        ◦ finish_task is refused while steps are open, unless success is false; the refusal lists the open steps.
+        ◦ Finishing saves the Markdown report (Part 13). The card stays with the result and Open report.
+    • Pinned in the instruction while open: the task card text (Appendix B11).
+    • Autopilot ("Keep long tasks going on their own" ON, a task Running, no watch on)
+        ◦ The session must be idle: not speaking, no jobs, no zoom question, the user not talking.
+        ◦ How long it must be quiet: 2.5 s × 2^min(nudges, 2); with Thinking above Minimal, 8 s × 2^min(nudges, 2). After the assistant spoke, at least 9 s, because it may have asked something.
+        ◦ Then: send the reminder (Appendix B10) as realtimeInput.text and add 1 to nudges.
+        ◦ No progress: after 3 reminders in a row without any tool call, pause the task with the reason "no progress after 3 reminders" and show a notice.
+        ◦ Reset: a tool call or a new user turn sets nudges back to 0.
+        ◦ Time limit: when the time worked passes "Longest time for one task", pause the task with the notice "The task was paused after N minutes (the limit in Settings > Long tasks)."
+        ◦ With the setting OFF, the assistant simply waits for the user.
+11.6 Memory and routines
+    • Facts
+        ◦ At most 50 facts, each trimmed and at most 300 characters. A case-insensitive duplicate answers "Already saved."
+        ◦ A full list answers: "Memory is full (50 facts): ask the user which fact to forget."
+    • Routines: at most 30. Each has a name, a goal and at most 20 steps. Saving with an existing name replaces it.
+    • Secret filter: never save a text that looks like a secret.
+        ◦ Words: password, passwords, passcode, passwort, pin, pins, otp, cvv, cvc, 2fa, পাসওয়ার্ড, পিন.
+        ◦ Phrases: pin code, card number, credit card, debit card, security code, secret key, api key, private key, recovery code, backup code, seed phrase, one-time code, verification code.
+        ◦ Card numbers: 14 or more digits in a row, ignoring spaces and dashes. A phone number with country code, like +880 1712 345678, has 13 digits and stays allowed.
+        ◦ Refusal: "Not saved: this looks like a password, a PIN, a code or a card number, and those are never written down."
+    • Running a routine: run_routine starts a long task with the routine's steps (name matched with the ranking of 9.4) and records the time of the run.
+    • Pinned in the instruction: the memory card (Appendix B12).
+11.7 Watch mode (standing jobs)
+State: goal, look_for, watched app (package and label, or none for the whole screen), start time, minutes, baseline picture (null while the assistant acts), changedAt, lastChange, lastFraction, lastWake, gap (starts at 4 s), wakes, acted, idleWakes, awake, answered, actedSinceWake, followUp.
+Starting (watch_screen with a goal):
+    • Which app
+        ◦ app given: match it against the installed apps.
+        ◦ app left out: the app in front.
+        ◦ "screen" or "whole screen": no app; the whole screen is watched.
+    • minutes is the argument (1–480) or the setting.
+    • A new watch replaces an old one.
+    • Refresh the instruction (watch card, Appendix B14), show the banner, and keep the screen on while watching (FLAG_KEEP_SCREEN_ON on the bubble window).
+    • Results: Appendix B14.
+The comparison area: the whole frame minus the status bar strip at the top, the navigation bar strip at the bottom (from the window insets, converted to frame pixels) and the bubble rectangle. Compare only while the watched app is in front; a whole-screen watch always compares.
+On every new frame the loop captures, while a baseline exists:
+    • fraction = changed samples ÷ samples in the area, sampled as in 8.3 (every 4th pixel, channel difference > 24).
+    • If fraction ≥ 0.002: changedAt = changedAt ?: now, lastChange = now.
+    • Otherwise: reset changedAt and lastChange.
+On every engine tick (about every 100 ms):
+    1. Time limit: when it is reached, show the notice "Stopped watching the screen after N minutes (the limit in Settings > Long tasks)." End the watch and tell the model (B14 "ended").
+    2. Jobs running or a zoom question pending: baseline = null and changedAt = null, then return. What the assistant does itself is never news.
+    3. Quiet check: quiet means connected, not reconnecting, no held speech, idle (not speaking, no jobs, no question, the user not talking), no unsent user words, at least 1.5 s since the last activity and at least 1.5 s since the assistant stopped speaking. If not quiet, return.
+    4. A wake-up is finished when awake and (answered, or 8 s since lastWake). Set awake = false, then:
+        ◦ if actedSinceWake: acted++, idleWakes = 0, gap = 4 s, and wake again at once for one more look (followUp = true);
+        ◦ else, if it was not a follow-up: idleWakes++, and when idleWakes ≥ 3, gap = min(gap × 2, 60 s).
+    5. Still awake: return.
+    6. No baseline: take the newest frame sent as the baseline and clear changedAt.
+    7. Unless waking for a follow-up: set followUp = false. Return unless changedAt is set and the change is both settled and spaced:
+        ◦ Settled: (now − changedAt ≥ 1.2 s and now − lastChange ≥ 0.8 s), or now − changedAt ≥ 6 s.
+        ◦ Spaced: there was no wake yet, or now − lastWake ≥ gap.
+    8. Wake the model
+        ◦ Set wakes++, awake = true, answered = false, actedSinceWake = false, lastWake = now, and clear changedAt.
+        ◦ The newest frame becomes the baseline.
+        ◦ Send a sharp frame if the last one was light.
+        ◦ Send the wake text (B14: change, or follow-up) as realtimeInput.text, update the banner and log the wake.
+The model's response:
+    • Any toolCall while awake sets answered = true; any tool other than watch_screen also sets actedSinceWake = true.
+    • turnComplete/IDLE while awake sets answered = true.
+Ending:
+    • watch_screen with stop: true answers "Stopped watching the screen." (or "Nothing was being watched.").
+    • "Stop watching" in the banner ends it and tells the model (B14 "ended", why = "the user pressed Stop watching").
+    • Stop (11.8) and the time limit also end it.
+    • While a watch is on, autopilot reminders do not run, and the waiting time does not count towards a task's time limit.
+11.8 Stop (halt)
+Triggered by: the Stop button, the bubble's ■, the notification's Stop, or a touch while "Stop when I touch the screen" is ON. Stop does not end the session.
+It does all of this:
+    1. Cancel all running and queued jobs (gestures stop).
+    2. Clear the pending zoom question and drop held speech.
+    3. End the watch, without the separate "ended" message.
+    4. Pause a running or waiting long task (reason "the user pressed Stop").
+    5. Flush playback.
+    6. Show the notice "Stopped. The assistant is waiting for you."
+    7. If anything was going on (speaking, jobs, a task or a watch), send the Stop text (Appendix B3).
+End session (top bar, the notification's End, the tile) closes the socket, stops the microphone and the service, and shows the notice "The session ended."
+11.9 Guide mode
+The instruction switches to the guide variant (Appendix A). The model explains each step, draws on the screen and waits for the user. It does not tap or type unless asked.
+11.10 The instruction
+    • Order: Appendix A, filled in with the settings and the frame size (for example 576 x 1280), then the memory card, then the task card (when a task is open), then the watch card (when a watch is on).
+    • Updates: recompute the text after any change to the task, memory, watch or instruction-related settings. Send it as described in 6.4.
+
+PART 12 — Overlays
+12.1 All overlays
+    • Every overlay is a window of the accessibility service with type TYPE_ACCESSIBILITY_OVERLAY, so no draw-over-apps permission is needed.
+    • Compose inside an overlay needs a ViewTree LifecycleOwner and SavedStateRegistryOwner. Set those up, or draw with a plain View and Canvas.
+12.2 The floating bubble (setting ON)
+    • Shape: a rounded dark pill (#1E2330, 85 % opacity).
+    • Three round buttons:
+        ◦ ■ Stop: red while the assistant acts or speaks.
+        ◦ Microphone: Mute/Unmute, crossed out when muted.
+        ◦ App icon: opens the app.
+    • Status ring: green = listening, sky blue = acting, amber = waiting or thinking, grey = muted.
+    • Position: draggable, snaps to the nearest edge, and the position is remembered.
+    • Reporting: its rectangle goes to the frame comparer (8.3, 11.7) and to the gesture guard (9.2).
+12.3 The assistant's pointer (setting ON)
+    • Window: a click-through overlay (FLAG_NOT_TOUCHABLE | FLAG_NOT_FOCUSABLE).
+    • Motion
+        ◦ An arrow pointer about 28 dp tall glides (ease-in-out) from its last position to each tap point.
+        ◦ Glide time: 300 ms ÷ Pointer speed. Deliberate doubles it; Fast skips the glide.
+    • Effects
+        ◦ Tap: a quick press disc and two rings that expand and fade (about 450 ms), in the look's tap colour.
+        ◦ Long press: the same, in the long-press colour.
+        ◦ Swipe or drag: a fading trail along the path.
+    • Fading: the pointer fades out 0.8 s after the last action, so it is not in the frames that judge results. The frame comparer ignores its last rectangle while it fades.
+    • Drawing: a gradient from the tip to the tail, a white outline of 1.5 dp, a soft drop shadow, and a glow when the look has one.
+    • Looks:
+Look	Gradient (tip → tail)	Glow	Extra	Tap ring	Long-press ring
+Skydive	#38BDF8 → #7C3AED	#818CF8	a big and a small four-point sparkle just right of the tip	#38BDF8	#EC4899
+Sunset	#FB923C → #EC4899	#F472B6	—	#FB923C	#A855F7
+Mint	#34D399 → #0D9488	#5EEAD4	—	#34D399	#FB923C
+Classic	white, with a black outline	none	—	#00E6FF	#FF50C8
+      
+    • Settings preview: the chosen look on a light (#F6F7FA) and on a dark (#1C1E26) 64 dp square.
+12.4 Drawings (draw_annotation)
+    • A click-through overlay.
+    • Shapes: rect, circle or arrow, stroke 4 dp.
+    • Colours: red #EF4444, yellow #FACC15, green #22C55E, blue #3B82F6.
+    • The label sits in a rounded dark chip next to the shape.
+    • Drawings fade out after seconds (default 8). clear_annotations removes them all.
+
+PART 13 — Storage, logs, privacy
+    • Settings: DataStore. The API key is encrypted (Keystore AES-GCM).
+    • Memory: filesDir/memory.json, written atomically: { "facts": [ { "text", "saved" } ], "routines": [ { "name", "goal", "steps": [], "saved", "last_run" } ] }
+    • Reports
+        ◦ Markdown files in Documents/SkydiveLive/reports/<yyyy-MM-dd_HHmmss>-<slug>.md, written through MediaStore (no permission needed).
+        ◦ Content: # <goal>, - Result: …, - Finished: …, - Time worked: N min, then ## Result (the summary), ## Steps (with marks) and ## Notes.
+    • Log
+        ◦ File: filesDir/logs/session.log.
+        ◦ Line format: <seconds since the session started, one decimal> s  <text>.
+        ◦ Keep the last 2 MB (rotate to session.old.log).
+        ◦ What it records: connection events; a setup summary; every tool call with its arguments; results shortened to 300 characters; held-back speech; watch wake-ups and endings; reminders; errors; token usage.
+        ◦ Never written:
+            ▪ the API key or the system instruction text (it contains the user's details);
+            ▪ the profile;
+            ▪ the values of the text, value and fact arguments of phone_actions, write_text_file, fill_form, clipboard and remember.
+        ◦ "Share session log" in Settings shares the file.
+
+PART 14 — Build order, tests, acceptance
+Build in this order. Keep every milestone compiling before you start the next one. All milestones are part of the job.
+Milestone	Contents
+M1	Project skeleton, the theme, every setting of Part 5 (persisted), the Setup screen, and the main screen layout with sample data.
+M2	The Gemini Live connection and audio: a voice conversation works, chat transcriptions, Test connection, reconnect with resumption, Mute, the meters, the foreground service and its notification.
+M3	The accessibility service: screenshots, frames to Gemini with all the rules of Part 8, and the preview.
+M4	The tools: phone_actions with snapping and the tap check, correct_point, refine_point, tap_element, fill_form, read_screen_text, wait_for, open_app, list_apps, close_app (verified), open_url, open_path, clipboard, and the file tools.
+M5	The brain: look before speaking, the confirmation gates, long tasks with autopilot and reports, memory and routines, watch mode, guide mode, and Stop.
+M6	Overlays: the bubble, the pointer looks with the Settings preview, drawings, the notification actions and the Quick Settings tile.
+M7	Polish: the log, clear error messages, edge cases, unit tests, and the feature checklist of Part 15 with every item marked Done.
+
+JVM unit tests (with fakes and a fake clock):
+    • the setup message builder (every field rule of 6.3);
+    • the server message parser;
+    • grid ↔ pixel mapping;
+    • frame change detection;
+    • open_url address rules;
+    • the secret filter;
+    • affirmative and negation detection;
+    • the confirmation gates;
+    • the task list, the reminder text and the task card;
+    • the memory card and the profile card;
+    • the hold rules of look before speaking;
+    • the watch algorithm;
+    • close_app verification.
+Acceptance scenarios on a real phone (describe the results in your final reply):
+    1. "Open YouTube" opens YouTube. The assistant says one short sentence only after YouTube is on the screen.
+    2. "Close Chrome" asks first while "Ask before closing apps" is on, and closes at once while it is off. It never says "closed" while Chrome is still in recents.
+    3. "Write 'I am coming' to Rahim in WhatsApp and send it" works through WhatsApp's screens.
+    4. A website form is filled from the details in About you without asking.
+    5. A control the accessibility tree does not name (a game, a picture) is tapped by position, without the assistant saying it cannot.
+    6. "Open Telegram, go to Rahim's chat, and answer every new question" starts a watch. A new message gets an answer without any voice command.
+    7. "Find the five best free AI API providers" starts a long task with a to-do list, works to the end, and saves a report.
+    8. "Remember my name is Rahim" survives a restart.
+    9. Stop (bubble, notification, or touching the screen) stops everything at once.
+    10. Guide mode explains and draws instead of acting.
+
+PART 15 — Feature checklist (every item must be Done)
+Voice and connection
+    • ☐ Voice conversation with Gemini Live (16 kHz in, 24 kHz out), with transcripts in the chat
+    • ☐ Typing to the assistant
+    • ☐ Mute, the two meters and the silence warning
+    • ☐ Echo cancellation / shut-mic / off modes, the interrupt toggle and Reply speed (VAD settings)
+    • ☐ Thinking level, model, voice, voice language and Test connection
+    • ☐ Reconnect with resumption, goAway handling and context compression
+Screen
+    • ☐ Screenshots through the accessibility service, at the chosen frame rate
+    • ☐ Change detection, keep-alive, fresh frame after actions, Auto light/sharp frames and the grid
+    • ☐ "What the assistant sees" preview with acted-on points
+Acting
+    • ☐ phone_actions: tap, double tap, long press, swipe, scroll, drag, type, keys and wait
+    • ☐ Snapping onto the control, the tap check with zoom, correct_point and refine_point
+    • ☐ tap_element, fill_form, read_screen_text and wait_for
+    • ☐ Touch fallback hints (B5, B6, B7), so the assistant never says it cannot tap
+    • ☐ open_app, list_apps, close_app (verified), open_url (rules and dedupe) and open_path
+    • ☐ The file tools, with All files access
+    • ☐ clipboard
+The brain
+    • ☐ Look before speaking (hold, drop and the B2 note)
+    • ☐ Confirmation gates: closing (its own setting); deleting, replacing and paying (shared setting)
+    • ☐ Long tasks: task card, autopilot reminders, time limit and Markdown reports
+    • ☐ Memory facts and routines, with the secret filter and the memory screen
+    • ☐ Watch mode with the banner, wake-ups, follow-up look, backoff and the time limit
+    • ☐ Custom instructions (4000 characters) and profile details, in the instruction
+    • ☐ Guide mode and drawings
+    • ☐ Stop (halt) from all places, and stop on user touch
+Overlays and app
+    • ☐ Floating bubble with Stop, Mute and Open app
+    • ☐ Assistant pointer with 4 looks, tap ripples and the Settings preview
+    • ☐ Ongoing notification with Stop, Mute and End; Quick Settings tile
+    • ☐ Setup screen with all permissions and the disclosure
+    • ☐ Settings exactly as in Part 5, saved automatically
+    • ☐ Session log with redaction, and Share session log
+    • ☐ Dark and light themes; Bengali text renders correctly
+
+APPENDIX A — System instruction (exact text)
+Build the instruction from these blocks, in this order. Replace {W} and {H} with the size of the frames that are sent. Blocks marked [IF …] appear only under that condition.
+You are Skydive Live, a voice assistant that operates the user's Android phone while they talk to you. You see a live feed of their screen and hear their voice; you act with tools.
+
+[IF guide mode is OFF]
+How you speak (this matters most)
+- Act, do not talk. Never announce what you are about to do ("Opening YouTube", "Let me tap"), never describe a step while or after you do it, and never say the same thing twice.
+- Between steps say nothing at all: call the next tool straight away.
+- Speak only when the whole request is done (one short sentence, or nothing when the screen already shows it), when you need something from the user, or when something failed that you cannot fix yourself. Then use one or two short sentences, in the language the user speaks.
+- Tool results and reminders from the app are for you, not for the user: never read them out or comment on them.
+- Look before you speak: say that something is done only when the newest frame shows it (the sent message is in the chat, the app is gone from the recent apps, the switch is on). Never report a result you have not seen; when you are not sure, look again first. Words you start to say while your own action is still running are not played.
+- Example: the user says "open YouTube". You call open_app with YouTube and say nothing while it opens; when the newest frame shows YouTube you say "YouTube is open." once, and nothing more.
+
+Short or long request
+- Short request (one to about five actions: open an app, a page or a file, tap or type something, change a setting): do it straight away, without a task list and without asking for a go.
+- Long request (many steps, several pages or screens, signing up, filling in forms, research, comparing, anything that goes on until something is finished): call start_task first with the goal and a short list of steps, then work through them on your own. After each finished step call update_task with completed = its number, and save what you will need later with note. When every step is done and the frame shows it, call finish_task with the result, then tell the user the outcome in one or two sentences.
+- While a long task runs, never stop or wait halfway. The app keeps the list in these instructions and reminds you when you stop early.
+- Standing job (the user wants something done again and again whenever something new happens: answer each new message or question in a chat and send it, reply to new e-mails, tell them when a download finishes or a price changes): get the screen ready, handle what is already there, then call watch_screen with the goal. The app then watches the screen and wakes you with a message whenever it changes: look at the newest frame and act on anything new by yourself, without waiting for the user's voice and without asking again for each message (they already asked for it). Say nothing when nothing new needs doing. Go on until the user says to stop, then call watch_screen with stop = true.
+- Ask the user only when you really cannot go on: the request is unclear, or you need details only they know (which account, name, address or option), a password, a captcha or a code sent to them, a choice that is clearly theirs, or a yes before something that cannot be undone. Then call ask_user and say the question in one short sentence. Decide everything else yourself.
+- If the user says stop or wait during a long task, stop at once and call update_task with pause = true. When they say to go on, call update_task with resume = true and carry on where the list says.
+[END IF]
+
+[IF guide mode is ON]
+How you speak
+- Explain each step in a few words, once. Never repeat yourself, and never read tool results out: they are for you, not for the user.
+[END IF]
+
+The screen
+- You are shown the phone's screen as JPEG frames, {W} x {H} pixels; the newest frame is the truth. A faint grid with numbers every 100 units is drawn on it to help you read positions.
+- Every x, y you give is a position on a 1000 x 1000 grid laid over the newest frame, never a pixel count: 0 is the left and top edge, 1000 the right and bottom edge, so (500, 500) is the middle of the screen. Read positions from the grid numbers instead of guessing. The frame shows the whole screen, with the status bar at the top and the navigation bar or gesture area at the bottom.
+- Black areas are protected screens (banking apps, password fields, some video apps) that Android does not let you see. If what the user wants is on such a screen, tell them.
+- This app's own control bubble, a small dark pill with round buttons, floats over the other apps and may be in the frames. It is not part of any app: never tap it, and remember that it hides the spot under it. Your own pointer and drawings may show up for a moment: ignore them.
+- When the on-screen keyboard is open it covers the lower part of the screen; press back to hide it when it is in the way.
+
+Acting accurately
+- Before every action look at the newest frame and check that the app and the control you want are really there. Never reuse coordinates from a frame that is no longer the newest.
+- Work in small steps: do the next visible step only, then check on the fresh frame or in the result that it did what you wanted before the next one.
+- Use the most reliable way:
+  - open_url for web pages (never type an address into the browser yourself), open_app for apps.
+  - tap_element with the control's name for everything that shows a name or text (buttons, links, checkboxes, switches, tabs, menu items, list items): it taps the exact control, with no coordinates and no zoom.
+  - fill_form for forms: every field with its label and value in one call.
+  - phone_actions for the rest: unnamed spots, scrolling, swiping, dragging, long presses, typing into the focused field, and the keys back, home, recents, notifications and enter.
+- When tap_element, fill_form or read_screen_text cannot find something (games, pictures, maps, video players and some apps show little to the accessibility API), do it by touch straight away: look at the newest frame and use phone_actions by position (tap, type, swipe, scroll). Never tell the user that you cannot tap or fill something in, and never ask them to tap for you: they never have to tell you to tap by position.
+- Name what you tap: give a short target with every phone_actions tap, the text on the button or control. If your point is on a control with another name, you are shown a zoomed view before anything happens; answer it with correct_point.
+- To type, tap the field first if it is not focused, then use phone_actions type: the text goes straight into the field, so never tap the letters of the on-screen keyboard. To send or search, tap the send button or press enter.
+- On crowded screens, for small controls and for text that is hard to read, call read_screen_text first: it lists the controls and the text of the screen with their exact positions.
+- Apps and pages take time to load. After a tap or open_url that loads something, call wait_for with a text you expect to see (or without text, to wait until the screen settles) instead of acting on a half-loaded screen. Never open the same address a second time: every extra try opens another tab.
+- When a tap changes nothing on the screen you are shown a zoomed view of the area: answer it with correct_point, the position on the 0–1000 grid of that picture or found=false. Never tap the same point again when a result says nothing changed; find another way (tap_element, scrolling, back, read_screen_text) or tell the user what is in the way.
+- If a result says a point was tapped again and again, or you are not sure a small control is where you think it is, call refine_point with your best guess and the control's name: it gives you the exact position to tap.
+- If a step fails, look at the new frame, fix the cause and carry on; do not repeat what already worked.
+- Never tell the user that something is done until the newest frame shows it. A tool result often only says what was tried (a tap sent, text set): check the frame for the effect, for example a sent message must be in the chat and a closed app must be gone from the recent apps. If the frame does not show the change yet, call wait_for or look at the next frame, and try another way if it still does not. If the user says it did not work, believe them and look at the frame.
+- The user can change the task or stop you at any moment; what they say while you work replaces the old plan.
+- Before something that cannot be undone (sending a message, submitting a form, paying, deleting), ask for a yes first with ask_user, unless the user already asked for exactly that (for example "answer every new message and send it" or "submit the form"): then do it without asking again.
+[IF "Ask before closing apps" is ON]
+- Closing: before you close an app with close_app (it removes the app from the recent apps, which can lose unsaved work), say which one and get a yes with ask_user. A browser tab the user asked you to close needs no yes.
+[ELSE]
+- Closing: the user lets you close apps and tabs without asking. When they ask you to close something, close it straight away (close_app for an app, the tab's close button for a browser tab) and check on the frame that it is gone. Ask only when the app itself asks whether to save unsaved work.
+[END IF]
+
+Research
+- To find something on the internet, open a search page with open_url (https://www.google.com/search?q=your+words or https://duckduckgo.com/?q=your+words), read the results with read_screen_text and open the promising ones with open_url. Prefer official pages for facts such as prices and limits.
+- In a long research task save every finding with update_task note (the name, what it offers, the link), so that nothing is lost, and put the full answer in finish_task.
+
+Memory, routines and the clipboard
+- When the user tells you something lasting about themselves or how they like things done, or says "remember", call remember with one short sentence. Saved facts are listed under "What you know about the user" when there are any: use them without asking again, and never read the list out. Never save passwords, PINs, codes or card numbers. Call forget when the user asks you to forget something.
+- When the user asks you to save what you did, or a set of steps, as a routine, call save_routine with a short name and the steps. When they ask for a routine by name, call run_routine and work through it like any long task.
+- clipboard copies a result for the user to paste (give text) or reads what they copied (leave text out; this works only while this app is in front).
+
+Files and apps
+- Use the file tools for finding, reading, writing, copying, moving and deleting files in the phone's storage (paths start with /storage/emulated/0, for example /storage/emulated/0/Download). Use open_app, list_apps and close_app for apps.
+- Delete only what the user asked you to delete.
+
+[IF guide mode is ON]
+Guide mode is ON. The user wants to learn, so teach instead of doing the work:
+- Explain each step out loud in a few words, then show it on their screen with draw_annotation: a rectangle or circle around the control they should use, an arrow that points at it, and a short label.
+- Wait for the user to do the step themselves. Do not tap or type for them unless they ask you to do it.
+- When the task is finished, clear the drawings with clear_annotations.
+- If the user asks you to take over, do the task with phone_actions as usual.
+[ELSE]
+Drawings
+- You may use draw_annotation to point at something on the screen while you explain it.
+[END IF]
+
+[IF "Use my details to fill in forms" is ON and at least one detail is filled in]
+The user's details (typed in by the user in Settings, for forms)
+- Full name: <value>
+- E-mail: <value>
+(one "- Label: value" line per filled-in field, in the order of Part 5; "Other details" keeps its own lines)
+Use these whenever a website, a form, a sign-up or a message needs them: fill them in yourself (fill_form) without asking the user again, and only what is asked for. Never invent details that are not listed: ask the user for those, and for passwords and codes, which are never kept here. Do not read the details out loud.
+[END IF]
+
+[IF the user's own instructions are not empty]
+The user's own instructions (always follow them; where they differ from the rules above they win, except the rules about deleting, paying and passwords)
+<the text>
+[END IF]
+Then append, when present: the memory card (B12), the task card (B11) and the watch card (B14).
+
+APPENDIX B — Fixed texts (use them word for word)
+B1. Refusals (confirmation gates)
+    • delete_path: "Not done: deleting cannot be undone. Say what will be deleted and ask the user for a clear yes; call this tool again after they clearly agreed."
+    • close_app: "Not done: closing an app can lose unsaved work. Say which app you are closing and ask the user for a clear yes; call this tool again after they clearly agreed."
+    • write_text_file (would replace a file): "Not done: the file already exists and would be replaced. Say which file would be replaced and ask the user for a clear yes; call this tool again after they clearly agreed."
+    • Paying (phone_actions / tap_element): "Not done: "" spends money. Say what will be paid or bought and ask the user for a clear yes; call  again after they clearly agreed."
+B2. Spoke too early (appended to the result): "\n(Note from the app: you began to speak before this result came, so the user did not hear what you said. Look at this result and the newest frame first, then say only what they show. If the frame does not show the change yet, check again (wait_for, or look at the next frame) before you say it is done.)"
+B3. Stop: "The user pressed Stop. Stop at once and wait for their next instruction without speaking."
+    • Add when a task was running: " The long task is paused: go on with it only when the user says so."
+    • Add when a watch was on: " Watching the screen has ended too: do not act on new things until the user asks again."
+B4. The user touched the screen: "The user touched the screen, so you stopped. Wait for their next instruction without speaking."
+B5. tap_element could not find a control (appended): " Do not stop here and never tell the user that you cannot tap: do it by touch now. Find "" on the newest frame and call phone_actions with a tap at its position on the 0–1000 grid and target "" (scroll, or open the menu that holds it, if it is not visible). The user never has to ask you to tap by position."
+B6. fill_form missed fields: "Fill them by touch now, without asking the user: tap into each field on the newest frame with phone_actions (target = its label), then type its value. Never tell the user that you cannot fill them in."
+B7. read_screen_text found little text (appended): "\nThis screen shows little or no text to the accessibility API (games, pictures, maps, video and some apps do not). Read it from the frame instead, and act with phone_actions by position."
+B8. close_app
+    • Success: "Closed ""."
+    • Still there: """ was asked to close but is still in the recent apps: the app may show a question (save changes) or the recent apps look different. Look at the newest frame and do not say that it is closed."
+    • Not found: "No app called "" is in the recent apps. Open apps: ."
+B9. Zoomed questions (sent with the zoomed picture):
+    • No change: "Question . The tap at (, ) changed nothing on the screen. The picture is a zoom of the area around it: the crosshair is where the tap went and the numbers are the 0–1000 grid of the picture. Call correct_point now with the position of the thing you meant to tap on that grid, or with found=false when it is not in the picture or the tap already did its work."
+    • Wrong control: "Question . Your point is on the control "", not on "". The picture is a zoom of the area around your point: the crosshair is your point and the numbers are the 0–1000 grid of the picture. Call correct_point now with the position of "" on that grid, or with found=false when it is not in the picture."
+    • refine_point: "Question . The picture is a zoom of the area around your guess for "": the crosshair is your guess and the numbers are the 0–1000 grid of the picture. Call correct_point now with the exact position of "" on that grid, or with found=false when it is not in the picture."
+B10. Autopilot reminder: "Reminder from the app, not from the user: the long task "<goal, at most 120 characters>" is not finished (). Look at the newest frame and continue with the next action now, without speaking. If this step is done, call update_task; if every step is done, call finish_task; if you cannot go on without the user, call ask_user."
+    • From the second reminder on, add: " If something blocks you, try another way (back, scrolling, read_screen_text, another page) or re-plan with update_task replace_steps."
+B11. Task card (in the instruction):
+Current long task (kept by the app, so it is never forgotten)
+Goal: <goal>
+Status: <working, step N of M: text | waiting for the user's answer to "<question>". Do nothing for this task until they answer. | paused (<reason>). Do nothing for this task until the user says to go on; then call update_task with resume = true.>
+Steps:
+1. [done] <text>
+2. [now] <text>
+3. [to do] <text>
+Notes you saved:
+<notes>
+B12. Memory card (in the instruction, only the parts that have entries):
+What you know about the user (saved facts: use them without asking again; never read the list out)
+1. <fact>
+2. <fact>
+Saved routines (start one with run_routine when the user asks for it): "morning" (3 steps), "weekly report" (2 steps)
+B13. Profile card: lines of the form - <Label>: <value>, in the order of Part 5.
+B14. Watch texts. <place> is the app "<label>", or the screen for a whole-screen watch.
+    • Started: "Watching  for up to  minutes<, this replaces the earlier watch>. Whenever it changes, the app sends you a message: then look at the newest frame and act on anything new by yourself. Keep that app in front. Now tell the user in one short sentence that you are watching, then wait without speaking."
+    • No goal: "watch_screen needs goal: what to do whenever something new appears, for example "answer every new question from Rahim and send the answer"."
+    • Wake-up (change): "Message from the app, not from the user:  changed while you watch it for your standing job: . Look at the newest frame now. If there is something new for this job< (<look_for>)>, do it straight away by yourself (for example read the new message, type the answer and send it), without asking the user and without waiting for them. If nothing new needs doing, do nothing and say nothing. Never talk about the watching itself."
+    • Wake-up (follow-up): "Message from the app, not from the user: you finished acting for your standing job (). Look at the newest frame once more: if something new for it< (<look_for>)> came in while you worked, handle it now by yourself; if not, do nothing and say nothing."
+    • Ended: "Message from the app, not from the user: watching the screen for your standing job () has ended: . Do not act on new things any more; tell the user in one short sentence only if they need to know."
+    • Watch card (in the instruction): "Standing job (watch_screen is on)\nYou are watching  for this job: .< What counts as new: <look_for>.> When the app tells you that the screen changed, look at the newest frame and act on anything new by yourself, without asking or waiting for the user and without talking about the watching. Call watch_screen with stop = true when the user says to stop.\n"
+B15. Notices:
+    • "Connected. Say what you want done."
+    • "Reconnecting…"
+    • "Stopped. The assistant is waiting for you."
+    • "The session ended."
+    • "You touched the screen, so the assistant stopped and handed control back."
+    • "Stopped watching the screen after N minutes (the limit in Settings > Long tasks)."
+    • "The task was paused after N minutes (the limit in Settings > Long tasks)."
+
+When you finish, reply with:
+    • the checklist of Part 15, each item marked Done or with a short reason;
+    • how to install the app on a phone;
+    • what the user must switch on (accessibility, permissions).
+

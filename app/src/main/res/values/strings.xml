@@ -1,0 +1,7 @@
+<resources>
+    <string name="app_name">Skydive Live</string>
+    <string name="accessibility_service_description">Skydive Live reads what is on your screen and taps, scrolls, and types for you only while a voice session runs. Screen images and your voice are sent directly to Google Gemini using your own API key so the assistant can understand and act on the screen. This app stores nothing on any server.</string>
+    <string name="tile_label">Skydive Live</string>
+    <string name="notification_channel_name">Skydive Live Session</string>
+    <string name="notification_channel_description">Shows while Skydive Live is listening and operating the phone.</string>
+</resources>
